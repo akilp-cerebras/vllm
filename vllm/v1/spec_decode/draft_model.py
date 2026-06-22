@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from typing_extensions import override
 
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.utils import replace
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader import get_model
@@ -29,6 +29,49 @@ class DraftModelProposer(SpecDecodeBaseProposer):
         )
         self._raise_if_vocab_size_mismatch()
         self._raise_if_draft_tp_mismatch()
+
+        # The standalone draft decode loop is a uniform query_len==1 decode and
+        # can be captured with FULL cudagraphs (one graph per batch-size bucket,
+        # reused across draft steps). Enable it when the resolved compilation
+        # config uses full cudagraphs and we are not forced eager. This is the
+        # intent flag, read at load time to wrap the model; it may be cleared in
+        # initialize_cudagraph_keys if the resolved cudagraph mode lacks full
+        # cudagraphs (e.g. the attention backend does not support them).
+        self.use_full_cudagraph_decode = (
+            self.compilation_config.cudagraph_mode is not None
+            and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            and not self.speculative_config.enforce_eager
+        )
+
+    @override
+    def initialize_cudagraph_keys(self, cudagraph_mode: CUDAGraphMode) -> None:
+        """Register cudagraph keys for the draft model.
+
+        When full cudagraphs are available we register the target's resolved
+        mode on the drafter dispatcher (full uniform-decode keys for the draft
+        decode loop, plus piecewise keys for the variable-length first pass),
+        using the draft decode query length of 1 token per request. Otherwise we
+        fall back to the base (PIECEWISE-only) behavior.
+        """
+        # cudagraph_mode is the resolved mode (load_model ran before resolution,
+        # so this is the authoritative decision point for FULL drafting).
+        self.use_full_cudagraph_decode = (
+            not self.speculative_config.enforce_eager
+            and cudagraph_mode.has_full_cudagraphs()
+        )
+        if self.use_full_cudagraph_decode:
+            self.cudagraph_dispatcher.initialize_cudagraph_keys(
+                cudagraph_mode,
+                uniform_decode_query_len=1 + self.num_speculative_tokens,
+            )
+            self._wrap_model_for_full_cudagraph()
+        else:
+            super().initialize_cudagraph_keys(cudagraph_mode)
+        logger.info(
+            "Draft model cudagraph keys initialized: mode=%s full_decode=%s",
+            self.cudagraph_dispatcher.cudagraph_mode,
+            self.use_full_cudagraph_decode,
+        )
 
     def _raise_if_vocab_size_mismatch(self):
         self.speculative_config.verify_equal_vocab_size_if_draft_model()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import contextmanager
 from importlib.util import find_spec
 from typing import Any, cast
 
@@ -14,7 +15,7 @@ from vllm.config import (
     replace,
 )
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model
@@ -137,6 +138,12 @@ class SpecDecodeBaseProposer:
 
         self.compilation_config = self.vllm_config.compilation_config
 
+        # When True, the draft decode loop (uniform query_len==1 decode) is
+        # captured/replayed with FULL cudagraphs. Subclasses that support this
+        # (e.g. DraftModelProposer) set it; EAGLE-style proposers leave it False
+        # and keep PIECEWISE-only behavior. See initialize_cudagraph_keys.
+        self.use_full_cudagraph_decode = False
+
         # Cudagraph dispatcher for PIECEWISE-only dispatching in eagle.
         # Keys are initialized later via initialize_cudagraph_keys() called from
         # gpu_model_runner._check_and_update_cudagraph_mode after
@@ -182,6 +189,13 @@ class SpecDecodeBaseProposer:
         self.hidden_states = torch.zeros(
             (self.max_num_tokens, self.hidden_size), dtype=self.dtype, device=device
         )
+
+        # Drafter-owned persistent block_table / seq_lens buffers, used to give
+        # the FULL-cudagraph draft decode loop stable addresses across propose
+        # calls. Allocated lazily on first use (block_table width depends on the
+        # runtime block table shape). See _bind_persistent_decode_buffers.
+        self._cg_block_table: torch.Tensor | None = None
+        self._cg_seq_lens: torch.Tensor | None = None
 
         # Will be set when we initialize the attention backend
         self.block_size: int = -1
@@ -446,7 +460,7 @@ class SpecDecodeBaseProposer:
                 self.build_per_group_and_layer_attn_metadata(common_attn_metadata)
             )
 
-            cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp = (
+            cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp, batch_desc = (
                 self._determine_batch_execution_and_padding(num_tokens)
             )
 
@@ -460,6 +474,7 @@ class SpecDecodeBaseProposer:
             num_tokens=num_input_tokens,
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
+            batch_descriptor=batch_desc,
             slot_mapping=self._get_slot_mapping(
                 slot_mapping_size, common_attn_metadata.slot_mapping
             ),
@@ -511,16 +526,25 @@ class SpecDecodeBaseProposer:
         # Generate the remaining draft tokens.
         draft_token_ids_list = [draft_token_ids]
 
-        cudagraph_runtime_mode, input_batch_size, batch_size_across_dp = (
-            self._determine_batch_execution_and_padding(batch_size)
+        cudagraph_runtime_mode, input_batch_size, batch_size_across_dp, loop_batch_desc = (
+            self._determine_batch_execution_and_padding(
+                batch_size, uniform_decode=self.use_full_cudagraph_decode
+            )
         )
-
         common_attn_metadata.num_actual_tokens = batch_size
         common_attn_metadata.max_query_len = 1
         common_attn_metadata.query_start_loc = self.arange[: batch_size + 1]
         common_attn_metadata.query_start_loc_cpu = torch.from_numpy(
             self.token_arange_np[: batch_size + 1]
         ).clone()
+
+        # For FULL cudagraph replay, the draft attention must read block_table
+        # and seq_lens from stable (drafter-owned) addresses across propose
+        # calls (the runner hands a fresh common_attn_metadata each step). All
+        # other loop tensors (input_ids, positions, slot_mapping,
+        # query_start_loc) already live in drafter-owned persistent buffers.
+        if self.use_full_cudagraph_decode:
+            self._bind_persistent_decode_buffers(common_attn_metadata, batch_size)
 
         # In padded drafter batch, we need to adjust the sequence lengths
         # to remove the "padding" (i.e. rejected tokens).
@@ -587,13 +611,19 @@ class SpecDecodeBaseProposer:
                 if timer.detail
                 else "draft: forward_loop"
             )
-            with set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=input_batch_size,
-                num_tokens_across_dp=batch_size_across_dp,
-                cudagraph_runtime_mode=cudagraph_runtime_mode,
-                slot_mapping=self._get_slot_mapping(input_batch_size),
+            with (
+                self._maybe_full_cudagraph_capture(
+                    cudagraph_runtime_mode, loop_batch_desc
+                ),
+                set_forward_context(
+                    per_layer_attn_metadata,
+                    self.vllm_config,
+                    num_tokens=input_batch_size,
+                    num_tokens_across_dp=batch_size_across_dp,
+                    cudagraph_runtime_mode=cudagraph_runtime_mode,
+                    batch_descriptor=loop_batch_desc,
+                    slot_mapping=self._get_slot_mapping(input_batch_size),
+                ),
             ):
                 with (
                     timer.time(loop_name),
@@ -1415,6 +1445,91 @@ class SpecDecodeBaseProposer:
                     "(communication: O(2*tp_size) vs O(vocab_size))."
                 )
 
+    def _bind_persistent_decode_buffers(
+        self, common_attn_metadata, batch_size: int
+    ) -> None:
+        """Copy block_table and seq_lens into drafter-owned persistent buffers
+        and rebind common_attn_metadata to them, so the FULL draft decode graph
+        captures stable addresses that remain valid across propose calls.
+        Allocated lazily because the block table width is only known at runtime.
+        """
+        block_table = common_attn_metadata.block_table_tensor
+        seq_lens = common_attn_metadata.seq_lens
+        if (
+            self._cg_block_table is None
+            or self._cg_block_table.shape[1] != block_table.shape[1]
+        ):
+            self._cg_block_table = torch.zeros(
+                (self.max_batch_size, block_table.shape[1]),
+                dtype=block_table.dtype,
+                device=block_table.device,
+            )
+            self._cg_seq_lens = torch.zeros(
+                self.max_batch_size, dtype=seq_lens.dtype, device=seq_lens.device
+            )
+        self._cg_block_table[:batch_size] = block_table[:batch_size]
+        self._cg_seq_lens[:batch_size] = seq_lens[:batch_size]
+        common_attn_metadata.block_table_tensor = self._cg_block_table[:batch_size]
+        common_attn_metadata.seq_lens = self._cg_seq_lens[:batch_size]
+
+    def _wrap_model_for_full_cudagraph(self) -> None:
+        """Wrap the draft model in a FULL cudagraph wrapper so the uniform
+        query_len==1 draft decode loop can be captured/replayed as a single
+        graph per batch-size bucket (mirrors the target model wrapping in
+        gpu_model_runner). The wrapper is a no-op pass-through whenever the
+        forward context's runtime mode is not FULL (e.g. the variable-length
+        first pass, which stays PIECEWISE/eager). Called from
+        initialize_cudagraph_keys, which runs after the cudagraph mode is
+        resolved and before the warmup capture window.
+        """
+        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+        if not isinstance(self.model, CUDAGraphWrapper):
+            self.model = CUDAGraphWrapper(
+                self.model, self.vllm_config, runtime_mode=CUDAGraphMode.FULL
+            )
+
+    @contextmanager
+    def _maybe_full_cudagraph_capture(
+        self, cudagraph_runtime_mode: CUDAGraphMode, batch_desc: BatchDescriptor
+    ):
+        """Lazily capture the draft FULL cudagraph for ``batch_desc``.
+
+        The target model captures all its graphs during the warmup window
+        (cudagraph capturing is disabled afterwards). The standalone draft
+        decode loop only has valid attention metadata during a real
+        ``propose`` call, so we capture its FULL graph lazily on the first
+        forward that needs it: temporarily re-enable capturing and enter a
+        graph_capture() context (CUDA graph capture requires a non-default
+        stream). Capturing and replaying inside ``propose`` guarantees the
+        captured buffer addresses match those used at replay. Subsequent
+        forwards (descriptor already captured) replay normally and skip this.
+        """
+        from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+        need_capture = (
+            cudagraph_runtime_mode == CUDAGraphMode.FULL
+            and isinstance(self.model, CUDAGraphWrapper)
+            and batch_desc not in self.model.concrete_cudagraph_entries
+        )
+        if not need_capture:
+            yield
+            return
+
+        import vllm.compilation.monitor as cg_monitor
+        from vllm.distributed.parallel_state import graph_capture
+
+        logger.info(
+            "[DRAFT-CG] lazily capturing draft FULL cudagraph for %s", batch_desc
+        )
+        prev_enabled = cg_monitor.cudagraph_capturing_enabled
+        cg_monitor.set_cudagraph_capturing_enabled(True)
+        try:
+            with graph_capture(device=self.device):
+                yield
+        finally:
+            cg_monitor.set_cudagraph_capturing_enabled(prev_enabled)
+
     @torch.inference_mode()
     def dummy_run(
         self,
@@ -1430,10 +1545,13 @@ class SpecDecodeBaseProposer:
             1 if only_one_forward_pass else self.num_speculative_tokens
         ):
             if fwd_idx <= 1:
-                cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp = (
-                    self._determine_batch_execution_and_padding(
-                        num_tokens, use_cudagraphs=use_cudagraphs
-                    )
+                (
+                    cudagraph_runtime_mode,
+                    num_input_tokens,
+                    num_tokens_across_dp,
+                    batch_desc,
+                ) = self._determine_batch_execution_and_padding(
+                    num_tokens, use_cudagraphs=use_cudagraphs
                 )
 
             # Make sure to use EAGLE's own buffer during cudagraph capture.
@@ -1452,6 +1570,7 @@ class SpecDecodeBaseProposer:
                 num_tokens=num_input_tokens,
                 num_tokens_across_dp=num_tokens_across_dp,
                 cudagraph_runtime_mode=cudagraph_runtime_mode,
+                batch_descriptor=batch_desc,
                 slot_mapping=slot_mapping_dict,
             ):
                 if self.supports_mm_inputs:
@@ -1575,9 +1694,11 @@ class SpecDecodeBaseProposer:
         self,
         num_tokens: int,
         use_cudagraphs: bool = True,
-    ) -> tuple[CUDAGraphMode, int, torch.Tensor | None]:
+        uniform_decode: bool = False,
+    ) -> tuple[CUDAGraphMode, int, torch.Tensor | None, BatchDescriptor]:
         cudagraph_mode, batch_desc = self.cudagraph_dispatcher.dispatch(
             num_tokens,
+            uniform_decode=uniform_decode,
             valid_modes=({CUDAGraphMode.NONE} if not use_cudagraphs else None),
         )
         num_tokens_padded = batch_desc.num_tokens
@@ -1613,7 +1734,7 @@ class SpecDecodeBaseProposer:
                 assert batch_desc.num_tokens == num_tokens_padded
                 num_tokens_across_dp[dp_rank] = num_tokens_padded
 
-        return cudagraph_mode, num_tokens_padded, num_tokens_across_dp
+        return cudagraph_mode, num_tokens_padded, num_tokens_across_dp, batch_desc
 
 
 # NOTE(woosuk): Currently, the below code is not used and we always use argmax
