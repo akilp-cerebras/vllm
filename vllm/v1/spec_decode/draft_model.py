@@ -60,9 +60,18 @@ class DraftModelProposer(SpecDecodeBaseProposer):
             and cudagraph_mode.has_full_cudagraphs()
         )
         if self.use_full_cudagraph_decode:
+            # The draft decode loop is a uniform query_len==1 decode (one token
+            # per request), so the dispatcher's uniform_decode_query_len must be
+            # 1. Using 1 + num_speculative_tokens here mis-buckets multi-request
+            # decode batches: the dispatcher computes num_reqs as
+            # num_tokens_padded // uniform_decode_query_len, so e.g. a 4-request
+            # batch collapses onto a (num_tokens=6, num_reqs=1) graph, baking a
+            # 1-sequence attention layout that is then replayed over 4 real
+            # requests -> cross-request attention contamination -> draft garbage.
+            # (FA3's scheduler_metadata depends on the exact num_reqs.)
             self.cudagraph_dispatcher.initialize_cudagraph_keys(
                 cudagraph_mode,
-                uniform_decode_query_len=1 + self.num_speculative_tokens,
+                uniform_decode_query_len=1,
             )
             self._wrap_model_for_full_cudagraph()
         else:
