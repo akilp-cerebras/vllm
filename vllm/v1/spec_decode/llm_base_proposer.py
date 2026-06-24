@@ -30,6 +30,7 @@ from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
 from vllm.v1.sample.metadata import SamplingMetadata
@@ -564,11 +565,29 @@ class SpecDecodeBaseProposer:
                 batch_size, uniform_decode=self.use_full_cudagraph_decode
             )
         )
-        common_attn_metadata.num_actual_tokens = batch_size
+        # The padded-metadata path applies only when the loop is dispatched to a
+        # FULL decode cudagraph. Registered FULL decode keys never exceed
+        # max_num_seqs (their sizes are <= uniform_decode_query_len * max_num_seqs
+        # == max_batch_size), so input_batch_size is guaranteed to fit the
+        # drafter's persistent buffers. When the loop falls to PIECEWISE/eager
+        # (e.g. cudagraph capture sizes that don't cover the query_len==1 decode),
+        # there is no capture/replay, so we keep the real batch_size and avoid
+        # padding past the buffer size.
+        use_full_decode_graph = (
+            self.use_full_cudagraph_decode
+            and cudagraph_runtime_mode == CUDAGraphMode.FULL
+        )
+        # Size the loop's attention metadata at the padded graph bucket
+        # (input_batch_size), not the real batch_size: the FULL decode graph
+        # bakes its query-token / request count, so it must be built at the
+        # constant padded count for every capture and replay. Rows beyond the
+        # real batch are seq_len-0 padding (set in _bind_persistent_decode_buffers).
+        md_size = input_batch_size if use_full_decode_graph else batch_size
+        common_attn_metadata.num_actual_tokens = md_size
         common_attn_metadata.max_query_len = 1
-        common_attn_metadata.query_start_loc = self.arange[: batch_size + 1]
+        common_attn_metadata.query_start_loc = self.arange[: md_size + 1]
         common_attn_metadata.query_start_loc_cpu = torch.from_numpy(
-            self.token_arange_np[: batch_size + 1]
+            self.token_arange_np[: md_size + 1]
         ).clone()
 
         # For FULL cudagraph replay, the draft attention must read block_table
@@ -576,15 +595,42 @@ class SpecDecodeBaseProposer:
         # calls (the runner hands a fresh common_attn_metadata each step). All
         # other loop tensors (input_ids, positions, slot_mapping,
         # query_start_loc) already live in drafter-owned persistent buffers.
-        if self.use_full_cudagraph_decode:
-            self._bind_persistent_decode_buffers(common_attn_metadata, batch_size)
+        if use_full_decode_graph:
+            self._bind_persistent_decode_buffers(
+                common_attn_metadata, batch_size, input_batch_size
+            )
+            # max_seq_len reaches FA3 as the baked max_seqlen_k scalar of the
+            # captured graph. The graph is captured at the seq_lens of one
+            # propose; as generation continues the real per-request lengths
+            # (seqused_k, read live) grow past that baked value and FA3 would
+            # truncate its KV loop -> degraded drafts. Pin it to the model max
+            # (the target captures its decode graph the same way) so the baked
+            # bound covers every sequence length.
+            common_attn_metadata.max_seq_len = self.max_model_len
+            # The (N,N) loop graph is captured once and replayed for every real
+            # request count that pads up to N. FA3 bakes the active-row layout at
+            # capture, so the graph MUST be captured with all N rows active
+            # (nonzero seq_len) -- exactly how the target captures its decode
+            # graph during warmup. We capture lazily during serving (real
+            # addresses), so only capture when the real batch fills the bucket
+            # (batch_size == input_batch_size); otherwise the capture would bake
+            # empty padding rows and mis-attend on replay. Partial batches run
+            # eager until a full batch captures the graph, after which they
+            # replay it correctly (their padding rows are seq_len-0, which a
+            # full-active capture handles).
+            if (
+                batch_size != input_batch_size
+                and loop_batch_desc not in self.model.concrete_cudagraph_entries
+            ):
+                cudagraph_runtime_mode = CUDAGraphMode.NONE
 
         # In padded drafter batch, we need to adjust the sequence lengths
         # to remove the "padding" (i.e. rejected tokens).
         # Only apply this adjustment when we have rejected tokens
-        # (i.e., not the first proposal).
+        # (i.e., not the first proposal). Only the real rows have rejected
+        # tokens; the cudagraph padding rows stay at seq_len 0.
         if self.num_speculative_tokens > 1 and num_rejected_tokens_gpu is not None:
-            common_attn_metadata.seq_lens -= num_rejected_tokens_gpu
+            common_attn_metadata.seq_lens[:batch_size] -= num_rejected_tokens_gpu
             # Invalidate the CPU-side shadows to avoid H<>D sync.
             common_attn_metadata._seq_lens_cpu = None
             common_attn_metadata._num_computed_tokens_cpu = None
@@ -1479,12 +1525,23 @@ class SpecDecodeBaseProposer:
                 )
 
     def _bind_persistent_decode_buffers(
-        self, common_attn_metadata, batch_size: int
+        self, common_attn_metadata, batch_size: int, input_batch_size: int
     ) -> None:
         """Copy block_table and seq_lens into drafter-owned persistent buffers
         and rebind common_attn_metadata to them, so the FULL draft decode graph
         captures stable addresses that remain valid across propose calls.
         Allocated lazily because the block table width is only known at runtime.
+
+        The metadata is bound at the *padded* ``input_batch_size`` (the graph's
+        bucket size), not the real ``batch_size``. The FULL decode graph is one
+        graph per bucket, replayed for any real request count that pads up to it
+        (e.g. a real B=1, B=2 or B=3 all replay the (4,4) graph). The captured
+        attention bakes its query-token / request count, so it MUST be captured
+        and replayed at the constant padded count; building at the real count
+        would bake whatever batch happened to capture the graph first (e.g. a
+        single active row) and then mis-attend every other replay. Rows
+        ``[batch_size:input_batch_size]`` are seq_len-0 / NULL_BLOCK_ID padding
+        that contribute nothing, mirroring the target runner's padded decode.
         """
         block_table = common_attn_metadata.block_table_tensor
         seq_lens = common_attn_metadata.seq_lens
@@ -1502,8 +1559,11 @@ class SpecDecodeBaseProposer:
             )
         self._cg_block_table[:batch_size] = block_table[:batch_size]
         self._cg_seq_lens[:batch_size] = seq_lens[:batch_size]
-        common_attn_metadata.block_table_tensor = self._cg_block_table[:batch_size]
-        common_attn_metadata.seq_lens = self._cg_seq_lens[:batch_size]
+        self._cg_seq_lens[batch_size:input_batch_size].fill_(0)
+        self._cg_block_table[batch_size:input_batch_size].fill_(NULL_BLOCK_ID)
+        common_attn_metadata.block_table_tensor = self._cg_block_table[:input_batch_size]
+        common_attn_metadata.seq_lens = self._cg_seq_lens[:input_batch_size]
+        common_attn_metadata.num_reqs = input_batch_size
 
     def _first_pass_full_eligible(self, common_attn_metadata, num_tokens: int) -> bool:
         """Whether the first draft pass can be captured as a FULL cudagraph.
