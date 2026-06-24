@@ -168,6 +168,12 @@ class CudagraphDispatcher:
         # This should be called only after attention backend is initialized. So we can
         # get the correct cudagraph mode after backend support is resolved.
         self.cudagraph_mode = cudagraph_mode
+        # Honor the caller's uniform decode query length. __init__ seeds this
+        # from the speculative config (1 + num_speculative_tokens), but the
+        # standalone draft model's decode loop is a true query_len==1 decode and
+        # passes 1 here; without storing it, _create_padded_batch_descriptor and
+        # dispatch() would keep computing num_reqs with the wrong query len.
+        self.uniform_decode_query_len = uniform_decode_query_len
 
         # Early exit if cudagraphs are disabled
         if cudagraph_mode == CUDAGraphMode.NONE:
