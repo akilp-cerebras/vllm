@@ -68,6 +68,17 @@ class CudagraphDispatcher:
         # Default cudagraph_mode to NONE until initialize_cudagraph_keys is called
         self.cudagraph_mode = CUDAGraphMode.NONE
 
+        # Optional fine-grained batch->padded map for the uniform-decode FULL
+        # path. The standalone draft model's decode loop is a query_len==1 decode
+        # whose natural buckets are batch sizes (1..max_num_seqs), but the shared
+        # compilation cudagraph_capture_sizes are rounded up to multiples of
+        # (1 + num_speculative_tokens) for the target's spec-decode shapes -- too
+        # coarse for the drafter (e.g. they may not contain any size <=
+        # max_num_seqs). When set (via initialize_cudagraph_keys'
+        # decode_capture_sizes), uniform-decode dispatch rounds through this map
+        # instead of _bs_to_padded_graph_size. None => use the shared sizes.
+        self._decode_bs_to_padded: list[int] | None = None
+
     def _compute_bs_to_padded_graph_size(self) -> None:
         """Pre-compute the mapping from batch size to padded graph size."""
         max_size = self.compilation_config.max_cudagraph_capture_size
@@ -107,6 +118,18 @@ class CudagraphDispatcher:
                             "Use values from cudagraph_capture_sizes."
                         )
 
+    def _compute_decode_bs_to_padded(self, decode_capture_sizes: list[int]) -> None:
+        """Build the fine-grained batch->padded map for the uniform-decode FULL
+        path from ``decode_capture_sizes`` (sorted, all <= max_num_seqs)."""
+        max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+        sizes = sorted(s for s in set(decode_capture_sizes) if 1 <= s <= max_num_seqs)
+        assert sizes, "decode_capture_sizes must contain at least one valid size"
+        max_size = sizes[-1]
+        self._decode_bs_to_padded = [0] * (max_size + 1)
+        for end, start in zip(sizes + [max_size + 1], [0] + sizes):
+            for bs in range(start, end):
+                self._decode_bs_to_padded[bs] = start if bs == start else end
+
     def _get_lora_cases(self) -> list[int]:
         """
         Returns list of has_lora values for CUDA graph capture.
@@ -137,12 +160,18 @@ class CudagraphDispatcher:
     ) -> BatchDescriptor:
         max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
         uniform_decode_query_len = self.uniform_decode_query_len
-        num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
 
         if uniform_decode and self.cudagraph_mode.has_mode(CUDAGraphMode.FULL):
+            # Round through the fine-grained decode map when present (drafter's
+            # query_len==1 decode); otherwise the shared coarse map.
+            if self._decode_bs_to_padded is not None:
+                num_tokens_padded = self._decode_bs_to_padded[num_tokens]
+            else:
+                num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
             num_reqs = min(num_tokens_padded // uniform_decode_query_len, max_num_seqs)
             assert num_tokens_padded % uniform_decode_query_len == 0
         else:
+            num_tokens_padded = self._bs_to_padded_graph_size[num_tokens]
             uniform_decode = False
             num_reqs = min(num_tokens_padded, max_num_seqs)
 
@@ -163,7 +192,10 @@ class CudagraphDispatcher:
         self.cudagraph_keys[runtime_mode].add(batch_descriptor)
 
     def initialize_cudagraph_keys(
-        self, cudagraph_mode: CUDAGraphMode, uniform_decode_query_len: int = 1
+        self,
+        cudagraph_mode: CUDAGraphMode,
+        uniform_decode_query_len: int = 1,
+        decode_capture_sizes: list[int] | None = None,
     ):
         # This should be called only after attention backend is initialized. So we can
         # get the correct cudagraph mode after backend support is resolved.
@@ -174,6 +206,12 @@ class CudagraphDispatcher:
         # passes 1 here; without storing it, _create_padded_batch_descriptor and
         # dispatch() would keep computing num_reqs with the wrong query len.
         self.uniform_decode_query_len = uniform_decode_query_len
+        # When the caller supplies its own uniform-decode capture sizes (the
+        # standalone draft model: fine batch-size buckets for its query_len==1
+        # decode), build the dedicated decode padding map so the coarse shared
+        # cudagraph_capture_sizes are not used for the decode FULL path.
+        if decode_capture_sizes is not None:
+            self._compute_decode_bs_to_padded(decode_capture_sizes)
 
         # Early exit if cudagraphs are disabled
         if cudagraph_mode == CUDAGraphMode.NONE:
@@ -217,14 +255,23 @@ class CudagraphDispatcher:
                 uniform_decode_query_len
                 * self.vllm_config.scheduler_config.max_num_seqs
             )
-            assert self.compilation_config.cudagraph_capture_sizes is not None, (
-                "Cudagraph capture sizes must be set when full mode is enabled."
-            )
-            cudagraph_capture_sizes_for_decode = [
-                x
-                for x in self.compilation_config.cudagraph_capture_sizes
-                if x <= max_num_tokens and x >= uniform_decode_query_len
-            ]
+            if decode_capture_sizes is not None:
+                # Drafter query_len==1 decode: register a FULL key per fine
+                # batch-size bucket (each is a (N, N) decode graph).
+                cudagraph_capture_sizes_for_decode = sorted(
+                    s
+                    for s in set(decode_capture_sizes)
+                    if uniform_decode_query_len <= s <= max_num_tokens
+                )
+            else:
+                assert self.compilation_config.cudagraph_capture_sizes is not None, (
+                    "Cudagraph capture sizes must be set when full mode is enabled."
+                )
+                cudagraph_capture_sizes_for_decode = [
+                    x
+                    for x in self.compilation_config.cudagraph_capture_sizes
+                    if x <= max_num_tokens and x >= uniform_decode_query_len
+                ]
             for bs, num_active_loras in product(
                 cudagraph_capture_sizes_for_decode, lora_cases
             ):

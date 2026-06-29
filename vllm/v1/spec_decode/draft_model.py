@@ -69,9 +69,17 @@ class DraftModelProposer(SpecDecodeBaseProposer):
             # 1-sequence attention layout that is then replayed over 4 real
             # requests -> cross-request attention contamination -> draft garbage.
             # (FA3's scheduler_metadata depends on the exact num_reqs.)
+            #
+            # The shared cudagraph_capture_sizes are rounded up to multiples of
+            # (1 + num_speculative_tokens) for the target's spec-decode shapes,
+            # which is too coarse for a query_len==1 decode (it can leave no
+            # bucket <= max_num_seqs). Supply our own fine batch-size buckets so
+            # every decode batch dispatches to a correctly-sized (N, N) FULL
+            # graph instead of falling back to PIECEWISE.
             self.cudagraph_dispatcher.initialize_cudagraph_keys(
                 cudagraph_mode,
                 uniform_decode_query_len=1,
+                decode_capture_sizes=self._draft_decode_capture_sizes(),
             )
             self._wrap_model_for_full_cudagraph()
         else:
@@ -81,6 +89,19 @@ class DraftModelProposer(SpecDecodeBaseProposer):
             self.cudagraph_dispatcher.cudagraph_mode,
             self.use_full_cudagraph_decode,
         )
+
+    def _draft_decode_capture_sizes(self) -> list[int]:
+        """Fine-grained batch-size buckets for the draft's query_len==1 decode
+        FULL cudagraphs: [1, 2, 4] then steps of 8, always including
+        max_num_seqs so the largest real batch fills its bucket exactly (the
+        decode graph is captured only at a full fill). Bounded by max_num_seqs
+        and the resolved max cudagraph capture size."""
+        max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+        max_cg = self.compilation_config.max_cudagraph_capture_size or max_num_seqs
+        cap = min(max_num_seqs, max_cg)
+        sizes = {1, 2, 4, cap}
+        sizes.update(range(8, cap + 1, 8))
+        return sorted(s for s in sizes if 1 <= s <= cap)
 
     def _raise_if_vocab_size_mismatch(self):
         self.speculative_config.verify_equal_vocab_size_if_draft_model()
