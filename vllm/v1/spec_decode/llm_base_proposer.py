@@ -197,8 +197,6 @@ class SpecDecodeBaseProposer:
         # runtime block table shape). See _bind_persistent_decode_buffers.
         self._cg_block_table: torch.Tensor | None = None
         self._cg_seq_lens: torch.Tensor | None = None
-        # query_start_loc buffer for the first draft pass (stride q0, not 1).
-        self._cg_f0_qsl: torch.Tensor | None = None
 
         # Will be set when we initialize the attention backend
         self.block_size: int = -1
@@ -459,58 +457,38 @@ class SpecDecodeBaseProposer:
                 )
             )
 
-            # The first draft pass scores the target's just-verified tokens. In
-            # steady-state spec decode it is a fixed-shape uniform batch
-            # (num_reqs requests, each with q0 = max_query_len query tokens), so
-            # it can be captured as a FULL cudagraph (one graph per num_reqs).
-            # Rebind its attention tensors to persistent buffers so the captured
-            # graph sees stable addresses across propose calls.
-            first_pass_full = self._first_pass_full_eligible(
-                common_attn_metadata, num_tokens
-            )
-            if first_pass_full:
-                first_pass_num_reqs = common_attn_metadata.batch_size()
-                self._bind_persistent_first_pass_buffers(
-                    common_attn_metadata, first_pass_num_reqs, num_tokens
-                )
-
+            # The first draft pass (forward_0) scores the target's just-verified
+            # tokens. It is a multi-token-query (prefill-shaped) batch, so it is
+            # NOT captured as a FULL cudagraph: FA3's FULL-cudagraph path needs
+            # the AOT scheduler_metadata buffer (holds the tile-count semaphore
+            # that must be re-zeroed each step), but the drafter builds with
+            # fast_build=True (and VLLM_BATCH_INVARIANT also disables AOT
+            # scheduling), so a FULL capture here corrupts the tile scheduler on
+            # replay, scaling with num_reqs. It runs via the PIECEWISE/dispatcher
+            # path instead. Only the uniform query_len==1 decode loop is
+            # FULL-captured (mirrors the target, which never FULL-captures
+            # multi-query batches).
             per_group_attn_metadata, per_layer_attn_metadata = (
                 self.build_per_group_and_layer_attn_metadata(common_attn_metadata)
             )
 
-            if first_pass_full:
-                cudagraph_runtime_mode = CUDAGraphMode.FULL
-                num_input_tokens = num_tokens
-                num_tokens_across_dp = None
-                batch_desc = BatchDescriptor(
-                    num_tokens=num_tokens,
-                    num_reqs=first_pass_num_reqs,
-                    uniform=True,
-                )
-            else:
-                (
-                    cudagraph_runtime_mode,
-                    num_input_tokens,
-                    num_tokens_across_dp,
-                    batch_desc,
-                ) = self._determine_batch_execution_and_padding(num_tokens)
+            cudagraph_runtime_mode, num_input_tokens, num_tokens_across_dp, batch_desc = (
+                self._determine_batch_execution_and_padding(num_tokens)
+            )
 
             model_kwargs, slot_mapping_size = self.build_model_inputs_first_pass(
                 num_tokens, num_input_tokens, mm_embed_inputs
             )
 
-        with (
-            self._maybe_full_cudagraph_capture(cudagraph_runtime_mode, batch_desc),
-            set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=num_input_tokens,
-                num_tokens_across_dp=num_tokens_across_dp,
-                cudagraph_runtime_mode=cudagraph_runtime_mode,
-                batch_descriptor=batch_desc,
-                slot_mapping=self._get_slot_mapping(
-                    slot_mapping_size, common_attn_metadata.slot_mapping
-                ),
+        with set_forward_context(
+            per_layer_attn_metadata,
+            self.vllm_config,
+            num_tokens=num_input_tokens,
+            num_tokens_across_dp=num_tokens_across_dp,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+            batch_descriptor=batch_desc,
+            slot_mapping=self._get_slot_mapping(
+                slot_mapping_size, common_attn_metadata.slot_mapping
             ),
         ):
             with (
@@ -1564,71 +1542,6 @@ class SpecDecodeBaseProposer:
         common_attn_metadata.block_table_tensor = self._cg_block_table[:input_batch_size]
         common_attn_metadata.seq_lens = self._cg_seq_lens[:input_batch_size]
         common_attn_metadata.num_reqs = input_batch_size
-
-    def _first_pass_full_eligible(self, common_attn_metadata, num_tokens: int) -> bool:
-        """Whether the first draft pass can be captured as a FULL cudagraph.
-
-        Eligible only in steady-state spec decode, where the first pass is a
-        fixed-shape uniform batch: num_reqs requests each with the same query
-        length q0 = max_query_len (num_spec drafts + bonus + extra slot), so
-        num_tokens == num_reqs * q0. Prefill / mixed / ragged batches (large or
-        non-uniform max_query_len) are excluded and fall back to the eager /
-        dispatcher path. Disabled under data parallelism (the first pass would
-        need cross-rank batch coordination, which we don't do here).
-        """
-        if not self.use_full_cudagraph_decode:
-            return False
-        if self.vllm_config.parallel_config.data_parallel_size > 1:
-            return False
-        num_reqs = common_attn_metadata.batch_size()
-        q0 = common_attn_metadata.max_query_len
-        return (
-            num_reqs >= 1
-            and q0 <= self.num_speculative_tokens + 2
-            and num_tokens == num_reqs * q0
-            and num_tokens <= self.max_num_tokens
-        )
-
-    def _bind_persistent_first_pass_buffers(
-        self, common_attn_metadata, num_reqs: int, num_tokens: int
-    ) -> None:
-        """Rebind the first pass's attention tensors to drafter-owned persistent
-        buffers so its FULL cudagraph captures stable addresses. Unlike the
-        decode loop, extend_all_queries_by_N produces a fresh query_start_loc,
-        seq_lens and slot_mapping (and block_table is the runner's), so all four
-        must be copied. block_table / seq_lens reuse the loop's buffers; the
-        first-pass query_start_loc has stride q0 (not 1) so it needs its own.
-        """
-        block_table = common_attn_metadata.block_table_tensor
-        seq_lens = common_attn_metadata.seq_lens
-        query_start_loc = common_attn_metadata.query_start_loc
-        slot_mapping = common_attn_metadata.slot_mapping
-        if (
-            self._cg_block_table is None
-            or self._cg_block_table.shape[1] != block_table.shape[1]
-        ):
-            self._cg_block_table = torch.zeros(
-                (self.max_batch_size, block_table.shape[1]),
-                dtype=block_table.dtype,
-                device=block_table.device,
-            )
-            self._cg_seq_lens = torch.zeros(
-                self.max_batch_size, dtype=seq_lens.dtype, device=seq_lens.device
-            )
-        if self._cg_f0_qsl is None:
-            self._cg_f0_qsl = torch.zeros(
-                self.max_batch_size + 1,
-                dtype=query_start_loc.dtype,
-                device=query_start_loc.device,
-            )
-        self._cg_block_table[:num_reqs] = block_table[:num_reqs]
-        self._cg_seq_lens[:num_reqs] = seq_lens[:num_reqs]
-        self._cg_f0_qsl[: num_reqs + 1] = query_start_loc[: num_reqs + 1]
-        self._slot_mapping_buffer[:num_tokens] = slot_mapping[:num_tokens]
-        common_attn_metadata.block_table_tensor = self._cg_block_table[:num_reqs]
-        common_attn_metadata.seq_lens = self._cg_seq_lens[:num_reqs]
-        common_attn_metadata.query_start_loc = self._cg_f0_qsl[: num_reqs + 1]
-        common_attn_metadata.slot_mapping = self._slot_mapping_buffer[:num_tokens]
 
     def _wrap_model_for_full_cudagraph(self) -> None:
         """Wrap the draft model in a FULL cudagraph wrapper so the uniform
