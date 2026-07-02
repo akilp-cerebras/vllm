@@ -156,6 +156,15 @@ class SpeculativeConfig:
     target_parallel_config: SkipValidation[ParallelConfig] = None  # type: ignore
     """The parallel configuration for the target model."""
 
+    # dynamic speculative decoding control
+    num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None
+    """Batch-size schedule used to dynamically choose speculative-token count.
+
+    Each entry is ``(range_start, range_end, num_speculative_tokens)`` with an
+    inclusive batch-size range. Only supported for standalone draft models
+    (``method == "draft_model"``) in this build.
+    """
+
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None  # type: ignore
     """The configuration of the draft model initialized internal."""
@@ -949,6 +958,17 @@ class SpeculativeConfig:
                 f"than zero ({self.num_speculative_tokens})."
             )
 
+        if (
+            self.num_speculative_tokens_per_batch_size is not None
+            and not self.uses_draft_model()
+        ):
+            raise ValueError(
+                "dynamic speculative decoding "
+                "(num_speculative_tokens_per_batch_size) is only supported for "
+                "standalone draft models (method='draft_model') in this build, "
+                f"but method is '{self.method}'."
+            )
+
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates
             self.synthetic_acceptance_rates = self._resolve_synthetic_acceptance_rates(
@@ -1052,6 +1072,9 @@ class SpeculativeConfig:
 
     def uses_draft_model(self) -> bool:
         return self.method == "draft_model"
+
+    def uses_dynamic_speculative_decoding(self) -> bool:
+        return self.num_speculative_tokens_per_batch_size is not None
 
     def uses_extract_hidden_states(self) -> bool:
         return self.method == "extract_hidden_states"

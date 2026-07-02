@@ -1247,6 +1247,25 @@ class VllmConfig:
         # final check of cudagraph mode after all possible updates
         if current_platform.is_cuda_alike():
             if (
+                self.speculative_config is not None
+                and self.speculative_config.uses_dynamic_speculative_decoding()
+                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            ):
+                # Unlike upstream, we do NOT force PIECEWISE here: the draft
+                # model's FULL cudagraph decode loop uses query_len==1 and is
+                # independent of K, so it stays valid as K varies. The target
+                # verification full-decode graph is captured at 1 + max K; on
+                # steps where dynamic K < max K it simply falls back to
+                # piecewise (via _is_uniform_decode), so no correctness issue.
+                logger.warning_once(
+                    "Dynamic speculative decoding is enabled with full "
+                    "cudagraphs. The draft model's FULL cudagraph decode loop "
+                    "is preserved (K-independent), but the target verification "
+                    "step falls back to piecewise on steps where the dynamic "
+                    "speculative-token count is below the configured maximum."
+                )
+
+            if (
                 self.compilation_config.cudagraph_mode.has_full_cudagraphs()
                 and self.model_config is not None
                 and not self.model_config.disable_cascade_attn
