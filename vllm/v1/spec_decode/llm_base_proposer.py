@@ -1670,6 +1670,14 @@ class SpecDecodeBaseProposer:
         cudagraph-safe even when num_tokens exceeds max_cudagraph_capture_size
         (which is sized for the target's num_spec+1 decode, one short of
         forward_0's num_spec+2 -- this is why we do NOT gate on it).
+
+        Dynamic SD note: self.num_speculative_tokens is overwritten at the top
+        of propose() with the scheduler's per-step K, so by the time this runs
+        it already reflects the current step's (dynamic) K, not the configured
+        ceiling -- q0 <= self.num_speculative_tokens + 2 stays correct as K
+        varies. What must stay in sync separately is warmup coverage: see
+        capture_first_pass_cudagraphs / _first_pass_q0_by_num_reqs, which
+        pre-capture a graph per num_reqs at THAT bucket's scheduled K.
         """
         if not self.use_full_cudagraph_decode:
             return False
@@ -1886,16 +1894,28 @@ class SpecDecodeBaseProposer:
         # Steady-state first-pass query length: num_spec drafts + bonus + the
         # one extra slot appended by extend_all_queries_by_N (matches serving;
         # see _first_pass_full_eligible, which bounds q0 <= num_spec + 2).
-        q0 = self.num_speculative_tokens + 2
-        # forward_0 captures one graph per EXACT num_reqs (no padding/bucketing),
-        # so to avoid a lazy-capture transient at any request count the batch
-        # passes through (ramp-up, steady state, and drain), warmup-capture every
-        # num_reqs in 1..max_num_seqs (num_splits is forced fixed at build time,
-        # so no max_cudagraph_capture_size gate is needed -- see
+        #
+        # Under Dynamic SD (speculative_config.num_speculative_tokens_per_batch_size)
+        # the scheduler picks a batch-size-dependent K per step via a dense,
+        # deterministic num_reqs -> K lookup, so q0 = K + 2 varies by num_reqs
+        # instead of being a single constant. _first_pass_q0_by_num_reqs()
+        # returns that per-bucket q0 (identical for every bucket in the static
+        # case). Without per-bucket q0, any num_reqs whose scheduled K differs
+        # from the configured max would never find its shape in
+        # concrete_cudagraph_entries and would fall back to a lazy capture
+        # mid-serving -- exactly the acceptance-dip transient this warmup pass
+        # exists to avoid.
+        num_reqs_to_q0 = self._first_pass_q0_by_num_reqs()
+        # forward_0 captures one graph per EXACT (num_reqs, q0) (no
+        # padding/bucketing), so to avoid a lazy-capture transient at any
+        # request count the batch passes through (ramp-up, steady state, and
+        # drain), warmup-capture every num_reqs in 1..max_num_seqs at its
+        # bucket's q0 (num_splits is forced fixed at build time, so no
+        # max_cudagraph_capture_size gate is needed -- see
         # _first_pass_full_eligible). Bounded only by the drafter buffers.
         buckets = [
-            n
-            for n in range(1, self.max_batch_size + 1)
+            (n, q0)
+            for n, q0 in num_reqs_to_q0.items()
             if n * q0 <= self.max_num_tokens
         ]
         if not buckets:
@@ -1911,20 +1931,44 @@ class SpecDecodeBaseProposer:
 
         logger.info(
             "[DRAFT-CG] warmup-capturing draft forward_0 FULL cudagraphs for "
-            "num_reqs=%s (q0=%d)",
+            "(num_reqs, q0)=%s",
             buckets,
-            q0,
         )
         prev_enabled = cg_monitor.cudagraph_capturing_enabled
         cg_monitor.set_cudagraph_capturing_enabled(True)
         try:
             with graph_capture(device=self.device):
-                for num_reqs in buckets:
+                for num_reqs, q0 in buckets:
                     self._warmup_capture_one_first_pass(
                         num_reqs, q0, block_table_width
                     )
         finally:
             cg_monitor.set_cudagraph_capturing_enabled(prev_enabled)
+
+    def _first_pass_q0_by_num_reqs(self) -> dict[int, int]:
+        """Map each num_reqs bucket (1..max_batch_size) to the forward_0 q0
+        (num_spec_for_that_bucket + 2) it actually runs with at serving time.
+
+        Static configs use the same q0 (self.num_speculative_tokens + 2) for
+        every bucket. Dynamic SD configs pick a batch-size-dependent K via the
+        same dense num_reqs -> K lookup the scheduler builds
+        (build_dynamic_sd_schedule_lookup), so each num_reqs bucket gets its
+        own q0. self.num_speculative_tokens is still the configured static
+        ceiling here: this runs during warmup, before any propose() call has
+        overridden it with a per-step dynamic K.
+        """
+        if not self.speculative_config.uses_dynamic_speculative_decoding():
+            q0 = self.num_speculative_tokens + 2
+            return {n: q0 for n in range(1, self.max_batch_size + 1)}
+
+        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_q0_lookup
+
+        q0_lookup = build_dynamic_sd_q0_lookup(
+            self.speculative_config.num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=self.max_batch_size,
+            vllm_num_speculative_tokens=self.num_speculative_tokens,
+        )
+        return {n: q0_lookup[n] for n in range(1, self.max_batch_size + 1)}
 
     def _warmup_capture_one_first_pass(
         self, num_reqs: int, q0: int, block_table_width: int

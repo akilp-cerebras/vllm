@@ -1257,12 +1257,23 @@ class VllmConfig:
                 # verification full-decode graph is captured at 1 + max K; on
                 # steps where dynamic K < max K it simply falls back to
                 # piecewise (via _is_uniform_decode), so no correctness issue.
+                # The draft model's forward_0 (first-pass, multi-query) FULL
+                # cudagraph is K-dependent (its shape is num_reqs * (K + 2)),
+                # so it is warmup-captured per num_reqs bucket at THAT
+                # bucket's scheduled K (see
+                # SpecDecodeBaseProposer._first_pass_q0_by_num_reqs) instead
+                # of a single static K -- this keeps forward_0 FULL-captured
+                # for every batch size the dynamic schedule reaches, with no
+                # lazy mid-serving capture.
                 logger.warning_once(
                     "Dynamic speculative decoding is enabled with full "
                     "cudagraphs. The draft model's FULL cudagraph decode loop "
-                    "is preserved (K-independent), but the target verification "
-                    "step falls back to piecewise on steps where the dynamic "
-                    "speculative-token count is below the configured maximum."
+                    "is preserved (K-independent), and the draft model's "
+                    "forward_0 FULL cudagraph is warmup-captured per batch "
+                    "size at that batch size's scheduled K. The target "
+                    "verification step falls back to piecewise on steps "
+                    "where the dynamic speculative-token count is below the "
+                    "configured maximum."
                 )
 
             if (

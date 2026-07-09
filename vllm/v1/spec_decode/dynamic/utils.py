@@ -146,3 +146,27 @@ def build_dynamic_sd_schedule_lookup(
         )
 
     return dense_schedule
+
+
+def build_dynamic_sd_q0_lookup(
+    num_speculative_tokens_per_batch_size: object,
+    vllm_max_batch_size: int,
+    vllm_num_speculative_tokens: int,
+    extra_slots: int = 2,
+) -> list[int]:
+    """Expand the configured schedule into a dense batch_size -> q0 lookup,
+    where q0 = K + extra_slots is the draft model's first-pass (forward_0)
+    query length for that batch size.
+
+    Standalone draft models score ``extra_slots`` extra positions per request
+    on top of the K draft tokens (the target's bonus token plus one extra
+    slot appended by ``extend_all_queries_by_N``), so a FULL-cudagraph warmup
+    capture of forward_0 must use this q0, not the dense K lookup directly,
+    to match the shape forward_0 actually runs at serving time.
+    """
+    dense_schedule = build_dynamic_sd_schedule_lookup(
+        num_speculative_tokens_per_batch_size,
+        vllm_max_batch_size=vllm_max_batch_size,
+        vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+    )
+    return [num_speculative_tokens + extra_slots for num_speculative_tokens in dense_schedule]
