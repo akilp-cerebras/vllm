@@ -6244,6 +6244,16 @@ class GPUModelRunner(
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
 
+        # Warmup-capture the standalone draft model's forward_0 (first-pass,
+        # uniform multi-query) FULL cudagraphs so serving replays them instead
+        # of lazily capturing mid-generation (lazy capture of a multi-query
+        # graph pollutes the capturing step's draft output). The drafter opens
+        # its own capture window internally. No-op unless the drafter is a
+        # draft_model proposer with FULL decode enabled.
+        drafter = getattr(self, "drafter", None)
+        if drafter is not None and hasattr(drafter, "capture_first_pass_cudagraphs"):
+            drafter.capture_first_pass_cudagraphs()
+
         # Lock workspace to prevent resizing during execution.
         # Max workspace sizes should have been captured during warmup/profiling.
         lock_workspace()

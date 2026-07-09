@@ -445,6 +445,17 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         if envs.VLLM_BATCH_INVARIANT:
             max_num_splits = 1
 
+        # Spec-decode drafter override: the standalone draft model's first pass
+        # (forward_0) FULL-captures a multi-query batch whose token count
+        # (num_reqs * (num_spec+2)) can exceed max_cudagraph_capture_size (which
+        # is sized for the target's num_spec+1 uniform decode), leaving
+        # max_num_splits at the dynamic (non-cudagraph-safe) value 0. Forcing a
+        # fixed split count keeps the captured graph valid at any token count.
+        # Set by the proposer around forward_0 builds only.
+        _forced = getattr(self, "_spec_decode_force_num_splits", None)
+        if _forced is not None:
+            max_num_splits = _forced
+
         def schedule(
             batch_size, cu_query_lens, max_query_len, seqlens, max_seq_len, causal
         ):
