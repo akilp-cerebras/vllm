@@ -225,6 +225,13 @@ class RequestStateStats:
     num_spec_draft_tokens: int = 0
     num_spec_accepted_tokens: int = 0
     spec_accepted_per_pos: list[int] = field(default_factory=list)
+    # Number of draft calls that actually attempted each position. Under
+    # dynamic speculative decoding K varies per step, so a position is not
+    # attempted on every draft call; dividing spec_accepted_per_pos by this
+    # (rather than by num_spec_drafts) keeps per-position acceptance rate
+    # correct instead of understated for higher positions. For static K this
+    # equals num_spec_drafts at every position, matching prior behavior.
+    spec_draft_per_pos: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -390,6 +397,14 @@ class IterationStats:
                 per_pos.append(0)
             for i in range(output.num_accepted_tokens):
                 per_pos[i] += 1
+            # Track how many draft calls attempted each position, so
+            # per-position acceptance rate can be normalized correctly under
+            # dynamic speculative decoding (see spec_draft_per_pos docstring).
+            draft_per_pos = req_stats.spec_draft_per_pos
+            while len(draft_per_pos) < output.num_draft_tokens:
+                draft_per_pos.append(0)
+            for i in range(output.num_draft_tokens):
+                draft_per_pos[i] += 1
 
         # Track if this request is corrupted (only check once per request)
         # Early exit if already marked as corrupted to avoid redundant checks

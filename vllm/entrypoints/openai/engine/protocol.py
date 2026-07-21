@@ -146,13 +146,19 @@ def build_spec_decode_stats(metrics_list: list[Any]) -> "SpecDecodeStats | None"
 
     Mirrors the derivations in ``SpecDecodingLogging.log``:
     mean acceptance length includes the bonus token (``1 + accepted/drafts``),
-    and per-position rate is ``accepted_per_pos[i] / drafts``. Throughput uses
-    the decode interval (``last_token_ts - first_token_ts``).
+    and per-position rate is ``accepted_per_pos[i] / drafted_per_pos[i]``
+    (normalizing by how many draft calls actually attempted position ``i``,
+    not by the total draft-call count ``drafts``: under dynamic speculative
+    decoding K varies per step, so a position is not attempted on every draft
+    call, and dividing by ``drafts`` would understate acceptance at higher
+    positions). Throughput uses the decode interval
+    (``last_token_ts - first_token_ts``).
     """
     num_drafts = 0
     num_draft_tokens = 0
     num_accepted_tokens = 0
     accepted_per_pos: list[int] = []
+    drafted_per_pos: list[int] = []
     first_token_ts = float("inf")
     last_token_ts = 0.0
     for m in metrics_list:
@@ -165,6 +171,10 @@ def build_spec_decode_stats(metrics_list: list[Any]) -> "SpecDecodeStats | None"
             if i >= len(accepted_per_pos):
                 accepted_per_pos.append(0)
             accepted_per_pos[i] += count
+        for i, count in enumerate(getattr(m, "spec_draft_per_pos", [])):
+            if i >= len(drafted_per_pos):
+                drafted_per_pos.append(0)
+            drafted_per_pos[i] += count
         first_token_ts = min(first_token_ts, m.first_token_ts)
         last_token_ts = max(last_token_ts, m.last_token_ts)
 
@@ -176,7 +186,10 @@ def build_spec_decode_stats(metrics_list: list[Any]) -> "SpecDecodeStats | None"
         num_accepted_tokens / num_draft_tokens if num_draft_tokens else 0.0
     )
     mean_acceptance_length = 1.0 + num_accepted_tokens / num_drafts
-    acceptance_rate_per_pos = [count / num_drafts for count in accepted_per_pos]
+    acceptance_rate_per_pos = [
+        accepted / drafted if drafted else 0.0
+        for accepted, drafted in zip(accepted_per_pos, drafted_per_pos)
+    ]
     draft_throughput = num_draft_tokens / decode_seconds if decode_seconds > 0 else 0.0
     accepted_throughput = (
         num_accepted_tokens / decode_seconds if decode_seconds > 0 else 0.0
