@@ -82,6 +82,21 @@ if TYPE_CHECKING:
     VLLM_MAIN_CUDA_VERSION: str = "13.0"
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
+    # Dynamic speculative decoding: when the per-step schedule selects K=0
+    # (drafting disabled at the current batch size), skip the draft model's
+    # forward_0 pass entirely instead of running it every step "to keep the
+    # drafter KV in sync". This makes the K=0 (high-batch) regime truly
+    # baseline-equivalent. The drafter KV is caught up via a bounded resync
+    # (every VLLM_DSD_SYNC_INTERVAL steps and on the K=0 -> K>0 transition).
+    # Off by default; only affects standalone draft_model with a dynamic
+    # num_speculative_tokens_per_batch_size schedule. Losslessness is
+    # unaffected either way (the target verifies every draft token).
+    VLLM_DSD_SKIP_DRAFT_AT_K0: bool = False
+    # Bounded-gap interval for the above: at most this many consecutive K=0
+    # steps are skipped before a catch-up drafter resync runs, so the resync
+    # query length stays within the drafter token buffer. Ignored unless
+    # VLLM_DSD_SKIP_DRAFT_AT_K0 is set.
+    VLLM_DSD_SYNC_INTERVAL: int = 32
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
     VLLM_USE_PRECOMPILED: bool = False
@@ -529,6 +544,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable batch-invariant mode: deterministic results regardless of
     # batch composition. Requires NVIDIA GPU with compute capability >= 9.0.
     "VLLM_BATCH_INVARIANT": lambda: bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0"))),
+    # Dynamic speculative decoding: skip drafter forward_0 when K=0 (see above).
+    "VLLM_DSD_SKIP_DRAFT_AT_K0": lambda: bool(
+        int(os.getenv("VLLM_DSD_SKIP_DRAFT_AT_K0", "0"))
+    ),
+    "VLLM_DSD_SYNC_INTERVAL": lambda: int(os.getenv("VLLM_DSD_SYNC_INTERVAL", "32")),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs
     "MAX_JOBS": lambda: os.getenv("MAX_JOBS", None),

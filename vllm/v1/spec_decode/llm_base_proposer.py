@@ -217,6 +217,18 @@ class SpecDecodeBaseProposer:
         )
         self._verify_stats: dict[str, list[float]] = {}
 
+        # Dynamic-SD "skip drafter forward_0 at K=0" state (see
+        # envs.VLLM_DSD_SKIP_DRAFT_AT_K0). When enabled, forward_0 is skipped on
+        # steps the schedule sets K=0, and the drafter KV is caught up by a
+        # bounded resync. _dsd_steps_since_sync counts consecutive skipped
+        # (K=0) steps since the drafter KV was last written; the drain-optimized
+        # design assumes a uniform per-request gap (at K=0 every request advances
+        # exactly one token/step), so a single global counter suffices. Zero
+        # behavioral effect unless the skip path (added separately) reads these.
+        self._dsd_skip_k0: bool = envs.VLLM_DSD_SKIP_DRAFT_AT_K0
+        self._dsd_sync_interval: int = max(1, envs.VLLM_DSD_SYNC_INTERVAL)
+        self._dsd_steps_since_sync: int = 0
+
         # Will be set when we initialize the attention backend
         self.block_size: int = -1
 
