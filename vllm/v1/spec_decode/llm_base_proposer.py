@@ -776,6 +776,19 @@ class SpecDecodeBaseProposer:
                 else:
                     last_hidden_states, hidden_states = ret_hidden_states
 
+            if self._verify_graph and cudagraph_runtime_mode == CUDAGraphMode.FULL:
+                self._verify_graph_vs_eager(
+                    phase="decode",
+                    model_kwargs=model_kwargs,
+                    per_layer_attn_metadata=per_layer_attn_metadata,
+                    batch_desc=loop_batch_desc,
+                    num_input_tokens=input_batch_size,
+                    num_tokens_across_dp=batch_size_across_dp,
+                    slot_mapping_dict=self._get_slot_mapping(input_batch_size),
+                    n_compare=batch_size,
+                    graph_last_hidden=last_hidden_states,
+                )
+
             hidden_states = hidden_states[:batch_size]
             with timer.time("draft: sample"):
                 draft_token_ids = self._greedy_sample(last_hidden_states[:batch_size])
