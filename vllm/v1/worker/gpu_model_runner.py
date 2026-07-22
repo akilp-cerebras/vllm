@@ -596,6 +596,16 @@ class GPUModelRunner(
         # previous-step stride must be tracked separately from the max K.
         self.prev_num_spec_tokens = 0
         self.valid_sampled_token_count_gpu: torch.Tensor | None = None
+        # Dynamic-SD skip-forward_0-at-K0 (see envs.VLLM_DSD_SKIP_DRAFT_AT_K0):
+        # per-request high-water mark of how far the DRAFT model's KV cache is
+        # populated (a position index into the sequence). On steps the schedule
+        # sets K=0 and the skip gate fires, the drafter forward_0 is skipped so
+        # this stays behind the target's num_computed_tokens; the pending gap
+        # [_dsd_draft_synced_pos[req] .. num_computed_tokens] is re-prefilled on
+        # the next real drafter call. Absent entry == synced position 0.
+        self._dsd_draft_synced_pos: dict[str, int] = {}
+        # Consecutive skipped (K=0) steps since the last real drafter forward_0.
+        self._dsd_steps_since_sync = 0
         if self.speculative_config:
             self.num_spec_tokens = self.speculative_config.num_speculative_tokens
             self.prev_num_spec_tokens = self.num_spec_tokens
@@ -1090,6 +1100,8 @@ class GPUModelRunner(
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+            # Drop dynamic-SD draft-KV high-water marks for finished requests.
+            self._dsd_draft_synced_pos.pop(req_id, None)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
